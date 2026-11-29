@@ -1,4 +1,4 @@
-"""📚 База знаний: категории → материалы (ТЗ, 3.1).
+"""📚 База знаний: категории → курсы → материалы (ТЗ, 3.1).
 
 Материалы фильтруются по концепции сотрудника. Открытие материала
 записывается в журнал: из него строится статистика «самые открываемые».
@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -97,6 +98,36 @@ async def back_to_categories(call: CallbackQuery, repo: Repository, employee: Em
     await call.answer()
 
 
+def subtopic_key(category_id: str, title: str) -> str:
+    # Категория входит в ключ: одинаковые курсы разных разделов не смешиваются.
+    return hashlib.sha256(f"{category_id}\0{title}".encode()).hexdigest()[:20]
+
+
+def material_rows(materials):
+    return [
+        [(f"{KIND_ICON.get(m.kind.lower(), '🔗')} {m.title}{' 🌱' if m.for_newbies else ''}", f"kb:mat:{m.id}")]
+        for m in materials
+    ]
+
+
+@router.callback_query(F.data.startswith("kb:topic:"))
+async def subtopic(call: CallbackQuery, repo: Repository, employee: Employee) -> None:
+    key = call.data.removeprefix("kb:topic:")
+    concept = await effective_concept(repo, employee)
+    visible = await repo.list_materials(concept, group=group_of(employee))
+    materials = [m for m in visible if m.subtopic and subtopic_key(m.category_id, m.subtopic) == key]
+    if not materials:
+        await call.answer("Курс недоступен или изменился. Откройте раздел заново.", show_alert=True)
+        return
+    first = materials[0]
+    cat = next((c for c in await repo.list_categories() if c.id == first.category_id), None)
+    if cat is None:
+        await call.answer("Раздел недоступен.", show_alert=True)
+        return
+    await _send_course(call, repo, employee, materials, cat.name)
+    await call.answer()
+
+
 @router.callback_query(F.data.startswith("kb:cat:"))
 async def category(call: CallbackQuery, repo: Repository, employee: Employee) -> None:
     category_id = call.data.removeprefix("kb:cat:")
@@ -104,12 +135,21 @@ async def category(call: CallbackQuery, repo: Repository, employee: Employee) ->
     materials = await repo.list_materials(concept, category_id, group=group_of(employee))
     cat = next((c for c in await repo.list_categories() if c.id == category_id), None)
     title = html.quote(cat.name) if cat else "Раздел"
-    rows = [
-        [(f"{KIND_ICON.get(m.kind.lower(), '🔗')} {m.title}{' 🌱' if m.for_newbies else ''}", f"kb:mat:{m.id}")]
-        for m in materials
-    ]
+    rows = []
+    seen = set()
+    # list_materials уже отсортирован по «порядок»: курс занимает место первого материала.
+    for m in materials:
+        if m.subtopic:
+            if m.subtopic in seen:
+                continue
+            seen.add(m.subtopic)
+            rows.append([(f"📁 {m.subtopic}", f"kb:topic:{subtopic_key(category_id, m.subtopic)}")])
+        else:
+            rows.extend(material_rows([m]))
     rows.append([("⬅️ Ко всем разделам", "kb:cats")])
     note = "\n🌱 — особенно полезно новичкам" if any(m.for_newbies for m in materials) else ""
+    if seen:
+        note = "\nВыберите курс:"
     text = f"📚 <b>{title}</b>{note}" if materials else f"📚 <b>{title}</b>\nЗдесь пока пусто."
     await call.message.edit_text(text, reply_markup=inline(rows))
     await call.answer()
@@ -261,13 +301,13 @@ async def _send_slides(message: Message, caption: str, photos: list) -> list[str
     return file_ids
 
 
-async def _send_drive_material(call: CallbackQuery, m, icon: str) -> None:
+async def _send_drive_material(call: CallbackQuery, m, icon: str, final_markup=None) -> None:
     caption = f"{icon} <b>{html.quote(m.title)}</b>"
     pdf_markup = inline([[(PDF_BUTTON, f"kb:pdf:{m.id}")]])
     cached = _sent_slides.get(m.id)
     if cached:
         await _send_slides(call.message, caption, cached)
-        await call.message.answer("Это вся презентация.", reply_markup=pdf_markup)
+        await call.message.answer("Это вся презентация.", reply_markup=final_markup or pdf_markup)
         return
     status = await call.message.answer("⏳ Готовлю слайды, это займёт несколько секунд…")
     try:
@@ -286,12 +326,52 @@ async def _send_drive_material(call: CallbackQuery, m, icon: str) -> None:
         ids = await _send_slides(call.message, caption, photos)
         if len(ids) == len(pages):
             _sent_slides[m.id] = ids
-        await call.message.answer("Это вся презентация.", reply_markup=pdf_markup)
+        await call.message.answer("Это вся презентация.", reply_markup=final_markup or pdf_markup)
     finally:
         try:
             await status.delete()
         except Exception:
             log.debug("Не удалось удалить служебное сообщение", exc_info=True)
+
+
+async def _send_course(call: CallbackQuery, repo: Repository, employee: Employee, materials, category_name: str) -> None:
+    """Показывает курс: слайды презентации и единое управление курсом."""
+    course_name = materials[0].subtopic or materials[0].title
+    presentation = next((m for m in materials if m.kind.lower() == "файл"), None)
+    video = next((m for m in materials if m.kind.lower() == "видео"), None)
+    rows = []
+    if presentation:
+        rows.append([(PDF_BUTTON, f"kb:pdf:{presentation.id}")])
+    if video:
+        rows.append([("▶️ Смотреть видео", f"kb:mat:{video.id}")])
+    rows.append([("⬅️ К курсам", f"kb:cat:{materials[0].category_id}")])
+    rows.append([("✅ Отметить курс как изученный", f"kb:course_done:{subtopic_key(materials[0].category_id, course_name)}")])
+    markup = inline(rows)
+    if presentation and direct_download_url(presentation.url):
+        try:
+            await _send_drive_material(call, presentation, "📎", final_markup=markup)
+            return
+        except Exception:
+            log.warning("Не удалось отправить курс %s", course_name, exc_info=True)
+    await call.message.answer(
+        f"📚 <b>{html.quote(course_name)}</b>\nПрезентация пока недоступна для просмотра слайдами.",
+        reply_markup=markup,
+    )
+
+
+@router.callback_query(F.data.startswith("kb:course_done:"))
+async def course_done(call: CallbackQuery, repo: Repository, employee: Employee) -> None:
+    key = call.data.removeprefix("kb:course_done:")
+    concept = await effective_concept(repo, employee)
+    materials = [m for m in await repo.list_materials(concept, group=group_of(employee))
+                 if m.subtopic and subtopic_key(m.category_id, m.subtopic) == key]
+    if not materials:
+        await call.answer("Курс недоступен или изменился.", show_alert=True)
+        return
+    for m in materials:
+        await repo.mark_done(employee.id, "материал", m.id)
+    await call.answer("Курс отмечен как изученный ✅", show_alert=True)
+    await call.message.answer(f"✅ Курс «{html.quote(materials[0].subtopic)}» отмечен как изученный.")
 
 
 @router.callback_query(F.data.startswith("kb:pdf:"))

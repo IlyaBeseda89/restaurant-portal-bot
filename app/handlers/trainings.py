@@ -12,7 +12,8 @@ import logging
 from aiogram import Bot, F, Router, html
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message, InputRichMessage
+from app import rich_cards
 
 from app.config import Config
 from app.formatting import event_card, month_title, when
@@ -21,7 +22,7 @@ from app.ics import build_ics
 from app.keyboards import BTN_SCHEDULE, BTN_TRAININGS, cancel_kb, inline, main_menu
 from app.models import Employee, Event, concept_matches, parse_datetime
 from app.notify import event_audience, event_participants, send_to
-from app.roles import Section
+from app.roles import Section, Role
 from app.scope import concept_key
 from app.storage.repository import Repository
 
@@ -43,12 +44,20 @@ async def _topics_by_id(repo: Repository) -> dict:
 
 
 async def _visible(repo: Repository, employee: Employee, events: list[Event]) -> list[Event]:
-    """Тренинги своей концепции и общие; ТУ, менеджер по обучению и HR видят все."""
-    concept = await repo.concept_of(employee)
-    return [e for e in events if concept_matches(e.concept_id or "все", concept)]
+    """HR видит всё, остальные — будущие открытые тренинги своих концепций и общие."""
+    if employee.role is Role.HR:
+        return events
+    from app.news_access import scope
+    concepts, _ = await scope(repo, employee)
+    if concepts is None:
+        restaurant = await repo.get_restaurant(employee.restaurant_id)
+        concepts = {restaurant.concept_id} if restaurant else set()
+    now = repo.now_local()
+    return [e for e in events if e.active and e.open and e.start and e.start >= now
+            and (not e.concept_id or e.concept_id.lower() == "все" or e.concept_id in concepts)]
 
 
-async def _main_view(repo: Repository, employee: Employee):
+async def _main_view(repo: Repository, employee: Employee, *, rich: bool = False):
     events = (await _visible(repo, employee, await repo.upcoming_events()))[:UPCOMING_LIMIT]
     topics = await _topics_by_id(repo)
     if not events:
@@ -57,8 +66,12 @@ async def _main_view(repo: Repository, employee: Employee):
         text = "🎓 <b>Ближайшие тренинги</b>\n\n" + "\n\n".join(
             event_card(e, topics.get(e.topic_id)) for e in events
         )
+    rich_parts = []
+    if not events:
+        rich_parts.append("<p>Ближайших тренингов в расписании пока нет.</p>")
     rows = []
     for e in events:
+        first_row = len(rows)
         name = topics[e.topic_id].name if e.topic_id in topics else "Тренинг"
         rows.append([(f"📅 В мой календарь: {name}, {e.start:%d.%m}", f"tr:ics:{e.id}")])
         if e.open:
@@ -69,22 +82,36 @@ async def _main_view(repo: Repository, employee: Employee):
             else:
                 full = 0 < e.capacity <= e.enrolled
                 rows.append([(f"{'⏳ В очередь' if full else '✍️ Записаться'}: {name}, {e.start:%d.%m}", f"tr:en:{e.id}")])
+        rich_parts.append(rich_cards.paragraphs(event_card(e, topics.get(e.topic_id))))
+        rich_parts.append(rich_cards.buttons(rows[first_row:]))
+        rich_parts.append("<hr>")
+    footer_start = len(rows)
     if events:
         rows.append([("📆 Скачать весь календарь (.ics)", "tr:ics:all")])
     rows.append([("🗓 Расписание по месяцам", "tr:months")])
+    if rich:
+        rich_parts.append(rich_cards.buttons(rows[footer_start:] + [[("Обычный вид", "tr:plain")]]))
+        return rich_cards.frame("Ближайшие тренинги", "".join(rich_parts)), None
     return text, inline(rows)
 
 
 @router.message(F.text == BTN_TRAININGS)
 async def trainings(message: Message, repo: Repository, employee: Employee) -> None:
+    text, markup = await _main_view(repo, employee, rich=rich_cards.enabled())
+    await rich_cards.show_training(message, text, markup)
+
+
+@router.callback_query(F.data == "tr:plain")
+async def plain_trainings(call: CallbackQuery, repo: Repository, employee: Employee) -> None:
     text, markup = await _main_view(repo, employee)
-    await message.answer(text, reply_markup=markup)
+    await call.message.edit_text(text, reply_markup=markup)
+    await call.answer()
 
 
 @router.callback_query(F.data == "tr:back")
 async def back(call: CallbackQuery, repo: Repository, employee: Employee) -> None:
-    text, markup = await _main_view(repo, employee)
-    await call.message.edit_text(text, reply_markup=markup)
+    text, markup = await _main_view(repo, employee, rich=rich_cards.enabled())
+    await rich_cards.show_training(call.message, text, markup, edit=True)
     await call.answer()
 
 
@@ -116,7 +143,7 @@ async def send_ics(call: CallbackQuery, repo: Repository, config: Config, employ
 async def months(call: CallbackQuery, repo: Repository, employee: Employee) -> None:
     now = repo.now_local()
     found = sorted({(e.start.year, e.start.month) for e in await _visible(repo, employee, await repo.list_events())
-                    if e.start and (e.start.year, e.start.month) >= (now.year, now.month)})
+                    if e.start and (employee.role is Role.HR or (e.start.year, e.start.month) >= (now.year, now.month))})
     if not found:
         await call.answer("В расписании пока нет тренингов.", show_alert=True)
         return
@@ -156,8 +183,8 @@ async def enroll(call: CallbackQuery, repo: Repository, employee: Employee) -> N
         "очередь": "Мест нет, вы в очереди. Сообщим, если место освободится.",
         "уже": "Вы уже записаны.",
     }
-    text, markup = await _main_view(repo, employee)
-    await call.message.edit_text(text, reply_markup=markup)
+    text, markup = await _main_view(repo, employee, rich=rich_cards.enabled())
+    await rich_cards.show_training(call.message, text, markup, edit=True)
     await call.answer(notes.get(result, "Не удалось записаться."), show_alert=result == "очередь")
 
 
@@ -170,8 +197,8 @@ async def unenroll(call: CallbackQuery, repo: Repository, bot: Bot, employee: Em
     promoted = await repo.cancel_enrollment(event.id, employee.id)
     repo.log(employee.id, "тренинг: отмена записи", event.id)
     await _notify_promoted(bot, repo, event, promoted)
-    text, markup = await _main_view(repo, employee)
-    await call.message.edit_text(text, reply_markup=markup)
+    text, markup = await _main_view(repo, employee, rich=rich_cards.enabled())
+    await rich_cards.show_training(call.message, text, markup, edit=True)
     await call.answer("Запись отменена.")
 
 
@@ -204,11 +231,14 @@ def _manager_buttons(event: Event):
 
 
 @router.message(F.text == BTN_SCHEDULE, manager_msg)
-async def schedule(message: Message, repo: Repository) -> None:
-    now = repo.now_local()
+async def schedule(message: Message, repo: Repository, employee: Employee) -> None:
+    await schedule_page(message, repo, employee)
+
+
+async def schedule_page(message, repo, employee, offset=0):
     topics = await _topics_by_id(repo)
-    events = [e for e in await repo.list_events() if e.start is None or (now - e.start).days <= 14]
-    events = events[:MANAGER_LIMIT]
+    all_events = await _visible(repo, employee, await repo.list_events())
+    events = all_events[offset:offset + MANAGER_LIMIT]
     add = inline([[("➕ Добавить тренинг", "ev:add")]])
     if not events:
         await message.answer(
@@ -224,6 +254,17 @@ async def schedule(message: Message, repo: Repository) -> None:
     )
     for e in events:
         await message.answer(event_card(e, topics.get(e.topic_id)), reply_markup=_manager_buttons(e))
+    if offset + MANAGER_LIMIT < len(all_events):
+        await message.answer("Остальные тренинги:", reply_markup=inline([
+            [("Показать ещё", f"sch:page:{offset + MANAGER_LIMIT}")]]))
+
+
+@router.callback_query(F.data.startswith("sch:page:"), HasAccess(Section.SCHEDULE_EDIT))
+async def schedule_more(call: CallbackQuery, repo: Repository, employee: Employee):
+    await call.answer()
+    offset = call.data.removeprefix("sch:page:")
+    if offset.isdigit():
+        await schedule_page(call.message, repo, employee, int(offset))
 
 
 async def _event_and_topic(repo: Repository, event_id: str):

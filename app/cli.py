@@ -24,6 +24,7 @@ LINK_ROLE = {
     Role.TRAINING_MANAGER: "trainer",
     Role.MODERATOR: "moderator",
     Role.HR: "hr",
+    Role.PORTAL_ADMIN: "portaladmin",
 }
 
 

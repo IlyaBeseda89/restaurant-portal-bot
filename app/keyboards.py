@@ -21,14 +21,18 @@ BTN_FEEDBACK = "💬 Голос команды"
 BTN_HELP = "❓ Помощь и контакты"
 BTN_START = "🌱 Мой старт"
 BTN_NEWS = "📰 Новости"
+BTN_THANKS = "🙏 Сказать спасибо"
 BTN_REQUEST = "📋 Заявка на тренинг"
 BTN_REQUESTS_INBOX = "🗂 Заявки"
 BTN_SCHEDULE = "🗓 Расписание"
 BTN_ADMIN = "⚙️ Админка"
 BTN_STATS = "📊 Статистика"
 BTN_CANCEL = "✖️ Отмена"
+BTN_TESTING = "📝 Тестирование"
 
 MENU_BUTTONS = {
+    BTN_TESTING,
+    BTN_THANKS,
     BTN_KNOWLEDGE, BTN_PRODUCTS, BTN_TRAININGS, BTN_FEEDBACK, BTN_HELP, BTN_START,
     BTN_REQUEST, BTN_REQUESTS_INBOX, BTN_SCHEDULE, BTN_ADMIN, BTN_STATS, BTN_NEWS,
 }
@@ -37,19 +41,24 @@ MENU_BUTTONS = {
 def main_menu(employee: Employee, is_newbie: bool) -> ReplyKeyboardMarkup:
     role = employee.role
     rows: list[list[str]] = []
-    if is_newbie:
+    if is_newbie or role.value == "hr":
         rows.append([BTN_START])
     rows.append([BTN_KNOWLEDGE, BTN_NEWS])
     rows.append([BTN_TRAININGS, BTN_FEEDBACK])
+    rows.append([BTN_THANKS])
 
     extra: list[str] = []
+    if can(role, Section.TESTING):
+        extra.append(BTN_TESTING)
     if can_request_training(employee):
         extra.append(BTN_REQUEST)
     if can(role, Section.REQUESTS_PROCESS):
         extra.append(BTN_REQUESTS_INBOX)
     if can(role, Section.SCHEDULE_EDIT):
         extra.append(BTN_SCHEDULE)
-    if can(role, Section.MANAGE_EMPLOYEES) or can(role, Section.MANAGE_CONTENT):
+    from app.groups import group_of, MANAGEMENT
+    from app.roles import Role
+    if can(role, Section.MANAGE_EMPLOYEES) or can(role, Section.MANAGE_CONTENT) or role is Role.DIRECTOR or (role is Role.EMPLOYEE and group_of(employee) == MANAGEMENT):
         extra.append(BTN_ADMIN)
     if can(role, Section.STATS):
         extra.append(BTN_STATS)

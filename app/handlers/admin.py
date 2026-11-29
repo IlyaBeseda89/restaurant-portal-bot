@@ -37,6 +37,8 @@ from app.models import Employee
 from app.roles import Role, Section
 from app.scope import concept_key
 from app.storage.repository import Repository
+from app import rich_cards
+from app import schema as S
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +83,7 @@ def assignable_roles(admin: Employee) -> list[Role]:
     if admin.role is Role.HR:
         return list(Role)
     if admin.role is Role.TRAINING_MANAGER:
-        return [r for r in Role if r is not Role.HR]
+        return [r for r in Role if r not in {Role.HR, Role.PORTAL_ADMIN}]
     return [Role.EMPLOYEE, Role.DIRECTOR]
 
 
@@ -133,7 +135,15 @@ MENU_TEXT = (
 @router.message(F.text == BTN_ADMIN)
 async def open_admin(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer(MENU_TEXT, reply_markup=_menu_markup())
+    if rich_cards.enabled():
+        rows = [
+            [("➕ Добавить сотрудника", "ad:ea"), ("🔎 Найти сотрудника", "ad:ef")],
+            [("➕ Материал", "ad:ma"), ("🗑 Скрыть материал", "ad:ml")],
+            [("➕ Карточка блюда", "ad:pa"), ("🗑 Скрыть карточку", "ad:pl")],
+        ]
+        await rich_cards.show_training(message, rich_cards.screen("⚙️ Админка", "<p>Управление сотрудниками, материалами и карточками.</p>", rows), None)
+    else:
+        await message.answer(MENU_TEXT, reply_markup=_menu_markup())
 
 
 @router.callback_query(F.data == "ad:menu")
@@ -186,13 +196,35 @@ async def _employee_card(repo: Repository, bot: Bot, admin: Employee, e: Employe
     return "\n".join(lines), inline(rows)
 
 
+async def _employee_rich_card(repo: Repository, bot: Bot, admin: Employee, e: Employee):
+    text, markup = await _employee_card(repo, bot, admin, e)
+    concept = await repo.concept_of(e)
+    materials = [m for m in await repo.list_materials(concept, group=None) if m.for_newbies]
+    progress = [r for r in await repo.backend.read_all(S.PROGRESS)
+                if r.get("сотрудник_id") == e.id and r.get("тип") == "материал"]
+    done = {r.get("объект_id") for r in progress}
+    by_id = {m.id: m for m in materials}
+    completed = [(by_id[r.get("объект_id")], r.get("дата", "")) for r in progress if r.get("объект_id") in by_id]
+    body = "<p>" + text.replace("\n", "<br>") + "</p>"
+    body += f"<h3>Прогресс обучения</h3><p>{len(done & set(by_id))} из {len(materials)} материалов изучено</p>"
+    if completed:
+        body += "<details><summary>Даты прохождения</summary><ul>" + "".join(
+            f"<li>{html.quote(m.title)} — {html.quote(date or 'дата не указана')}</li>" for m, date in completed
+        ) + "</ul></details>"
+    rows = [[(b.text, b.callback_data)] for row in markup.inline_keyboard for b in row if b.callback_data]
+    return rich_cards.screen("👤 Карточка сотрудника", body, rows)
+
+
 async def _show_employee(call: CallbackQuery, repo: Repository, bot: Bot, admin: Employee, emp_id: str) -> None:
     e = await repo.get_employee(emp_id)
     if e is None:
         await call.answer("Сотрудник не найден.", show_alert=True)
         return
     text, markup = await _employee_card(repo, bot, admin, e)
-    await call.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    if rich_cards.enabled():
+        await call.message.edit_text(rich_message=await _employee_rich_card(repo, bot, admin, e), parse_mode=None)
+    else:
+        await call.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
     await call.answer()
 
 

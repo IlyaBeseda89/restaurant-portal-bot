@@ -109,6 +109,7 @@ class Employee:
     all_concepts: bool | None = None  # None = решает роль; True/False = задано в таблице
     group: str = ""  # руководители / менеджмент / сотрудники; пусто = по роли и должности
     trainer: bool = False  # ведёт тренинги: можно назначить ведущим
+    registration_date: date | None = None  # дата привязки Telegram к сотруднику
 
     def is_newbie(self, today: date, newbie_days: int) -> bool:
         if self.newbie_override is not None:
@@ -177,6 +178,7 @@ class Material:
     for_newbies: bool
     order: int
     group: str = ""  # для кого: пусто = всем
+    subtopic: str = ""  # одинаковое название объединяет материалы внутри категории
 
     def visible_for_concept(self, concept_id: str | None) -> bool:
         return concept_matches(self.concept_id, concept_id)
@@ -223,6 +225,7 @@ class NewsPost:
     visible: bool = True
     sent: int = 0
     edited: str = ""  # когда правили после публикации
+    restaurant_id: str = ""
 
 
 @dataclass

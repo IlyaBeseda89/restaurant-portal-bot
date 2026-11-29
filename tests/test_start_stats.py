@@ -1,3 +1,4 @@
+from app.handlers.start import _course_key
 from app.keyboards import BTN_START, BTN_STATS
 from tests.conftest import register
 
@@ -21,8 +22,10 @@ async def test_newbie_sees_checklist_with_own_concept(h, repo):
     buttons = data(h.last_markup(100))
     me = await repo.get_employee_by_telegram(100)
     concept = await repo.concept_of(me)
-    expected = {m.id for m in await repo.list_materials(concept) if m.for_newbies}
-    assert {b.removeprefix("st:m:") for b in buttons if b.startswith("st:m:")} == expected
+    expected = {m.subtopic or m.title for m in await repo.list_materials(concept) if m.for_newbies}
+    assert {b.removeprefix("st:c:") for b in buttons if b.startswith("st:c:")} == {
+        _course_key(name) for name in expected
+    }
 
 
 async def test_mark_done_updates_progress_and_notifies_manager(h, repo):

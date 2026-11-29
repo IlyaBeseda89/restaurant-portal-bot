@@ -10,6 +10,7 @@ class Role(str, Enum):
     TRAINING_MANAGER = "менеджер по обучению"
     MODERATOR = "модератор"
     HR = "hr"
+    PORTAL_ADMIN = "администратор портала"
 
     @classmethod
     def parse(cls, value: str | None) -> "Role | None":
@@ -26,6 +27,8 @@ class Role(str, Enum):
             "модератор": cls.MODERATOR, "модератор концепции": cls.MODERATOR,
             "moderator": cls.MODERATOR,
             "hr": cls.HR, "администратор": cls.HR, "admin": cls.HR,
+            "администратор портала": cls.PORTAL_ADMIN, "portal_admin": cls.PORTAL_ADMIN,
+            "portaladmin": cls.PORTAL_ADMIN,
         }
         return aliases.get(v)
 
@@ -38,6 +41,7 @@ class Role(str, Enum):
             Role.TRAINING_MANAGER: "Менеджер по обучению",
             Role.MODERATOR: "Модератор концепции",
             Role.HR: "HR / администратор",
+            Role.PORTAL_ADMIN: "Администратор портала",
         }[self]
 
 
@@ -56,6 +60,7 @@ class Section(str, Enum):
     STATS = "stats"
     NEWS_READ = "news_read"
     NEWS_POST = "news_post"
+    TESTING = "testing"
 
 
 _ALL = set(Role)
@@ -65,6 +70,7 @@ _E, _D, _T, _M, _MOD, _HR = (
 
 # Матрица 2.2. «Новичок» — не роль, а флаг: онбординг открыт новичкам дополнительно.
 ACCESS: dict[Section, set[Role]] = {
+    Section.TESTING: {Role.HR, Role.PORTAL_ADMIN},
     Section.KNOWLEDGE: _ALL,
     Section.PRODUCTS: _ALL,
     Section.ONBOARDING: {_M, _MOD, _HR},

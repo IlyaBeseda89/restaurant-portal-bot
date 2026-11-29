@@ -53,6 +53,7 @@ def _news(row: Row) -> NewsPost | None:
         visible=row.get("статус", "").strip().lower() != "скрыто",
         sent=parse_int(row.get("разослано"), 0),
         edited=row.get("изменено", "").strip(),
+        restaurant_id=row.get("ресторан_id", "").strip(),
     )
 
 
@@ -71,6 +72,7 @@ def _employee(row: Row) -> Employee | None:
         position=row.get("должность", "").strip(),
         role=role,
         start_date=parse_date(row.get("дата_старта")),
+        registration_date=parse_date(row.get("дата_регистрации")),
         active=parse_bool(row.get("активен"), default=True),
         invite_code=row.get("пригласительный_код", "").strip(),
         newbie_override=parse_bool(newbie_raw) if newbie_raw else None,
@@ -82,7 +84,18 @@ def _employee(row: Row) -> Employee | None:
     )
 
 
-CROSS_CONCEPT_ROLES = {Role.TU, Role.TRAINING_MANAGER, Role.HR}
+CROSS_CONCEPT_ROLES = {Role.TU, Role.TRAINING_MANAGER, Role.HR, Role.PORTAL_ADMIN}
+OFFICE_RESTAURANT_ID = "office"
+
+
+def _is_office_restaurant(restaurant: Restaurant | None) -> bool:
+    """Служебный ресторан «Офис» не привязывает сотрудника к концепции."""
+    if restaurant is None:
+        return False
+    return (
+        restaurant.id.strip().lower() == OFFICE_RESTAURANT_ID
+        or restaurant.name.strip().lower() == "офис"
+    )
 
 # Служебная строка сводки: сколько разных сотрудников были активны в этот день
 ACTIVE_USERS = "активных"
@@ -115,6 +128,18 @@ class Repository:
         return str(max((parse_int(r.get("id"), 0) for r in rows), default=0) + 1)
 
     # ---------- сотрудники ----------
+
+    async def list_tests(self, restaurant_id: str | None = None) -> list[Row]:
+        rows = await self.backend.read_all(S.TESTING)
+        return [r for r in reversed(rows) if r.get("id") and
+                (restaurant_id is None or r.get("ресторан_id") == restaurant_id)]
+
+    async def save_test(self, row: Row) -> None:
+        # Повторное нажатие или повтор после сетевой ошибки не создаёт второй опрос.
+        async with self._id_lock:
+            if any(r.get("id") == row["id"] for r in await self.backend.read_all(S.TESTING)):
+                return
+            await self.backend.append(S.TESTING, row)
 
     async def list_employees(self) -> list[Employee]:
         rows = await self.backend.read_all(S.EMPLOYEES)
@@ -157,7 +182,7 @@ class Repository:
         ]
 
     async def bind_telegram(self, employee: Employee, telegram_id: int, phone: str) -> bool:
-        changes = {"telegram_id": str(telegram_id)}
+        changes = {"telegram_id": str(telegram_id), "дата_регистрации": self.now().strftime("%d.%m.%Y")}
         if phone and not employee.phone:
             changes["телефон"] = phone
         key_col = "id" if employee.id != employee.invite_code else "пригласительный_код"
@@ -217,6 +242,8 @@ class Repository:
             return None
         if employee.restaurant_id:
             restaurant = await self.get_restaurant(employee.restaurant_id)
+            if _is_office_restaurant(restaurant):
+                return None
             if restaurant and restaurant.concept_id.strip():
                 return restaurant.concept_id.strip()
         return ""
@@ -246,6 +273,7 @@ class Repository:
                 concept_id=r.get("концепция_id", ""),
                 for_newbies=parse_bool(r.get("для_новичков"), default=False),
                 order=parse_int(r.get("порядок"), 100), group=r.get("для_групп", "").strip(),
+                subtopic=(r.get("название курса") or r.get("подтема", "")).strip(),
             )
             if not m.visible_for_concept(concept_id):
                 continue
@@ -772,6 +800,7 @@ class Repository:
                 "id": post.id, "дата": self._now_str(), "автор_id": post.author_id, "автор": post.author,
                 "заголовок": post.title, "текст": post.text, "концепция_id": post.concept_id,
                 "фото": post.photo, "статус": "опубликовано", "разослано": str(post.sent),
+                "ресторан_id": post.restaurant_id,
             })
         return post.id
 

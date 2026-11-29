@@ -2,6 +2,10 @@ from aiogram import Router
 
 from app.handlers import (
     admin,
+    testing,
+    adaptation,
+    thanks,
+    local_staff,
     feedback,
     knowledge,
     menu,
@@ -21,6 +25,9 @@ def build_router() -> Router:
     # Порядок важен: общие «ловушки» (menu) подключаются последними
     root.include_routers(
         registration.router,
+        testing.router,
+        adaptation.router,
+        thanks.router,
         feedback.chat_router,
         knowledge.router,
         products.router,
@@ -28,6 +35,7 @@ def build_router() -> Router:
         schedule_add.router,
         training_requests.router,
         admin.router,
+        local_staff.router,
         start.router,
         stats.router,
         feedback.router,

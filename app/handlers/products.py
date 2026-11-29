@@ -13,7 +13,10 @@ import logging
 import re
 
 from aiogram import F, Router, html
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message, InputRichMessage
+from aiogram.exceptions import TelegramBadRequest
+from html import escape
+from app import rich_cards
 
 from app.handlers.common import Registered
 from app.keyboards import BTN_PRODUCTS, inline
@@ -149,16 +152,46 @@ async def category(call: CallbackQuery, repo: Repository, employee: Employee) ->
     await call.answer()
 
 
+def rich_card(p: Product, rows, *, with_photo=True, done=False) -> InputRichMessage:
+    parts = [f"<h2>{escape(p.name)}</h2>", f"<p><i>{escape(p.category)}</i></p>"]
+    photo = photo_direct_url(p.photo_url)
+    if photo and with_photo:
+        parts.append(f'<img src="{escape(photo, quote=True)}">')
+    for title, value in (("Состав", p.ingredients), ("Аллергены", p.allergens or "В карточке не указаны, уточните у шефа"), ("Как готовим и подаём", p.method), ("Что предложить к блюду", p.pairings)):
+        if value:
+            parts.append(f"<h3>{title}</h3><p>{escape(value).replace(chr(10), '<br>')}</p>")
+    if p.storytelling:
+        parts.append(f"<details><summary>Что рассказать гостю</summary><p>{escape(p.storytelling).replace(chr(10), '<br>')}</p></details>")
+    if done:
+        parts.append("<p>✅ Изучено</p>")
+    parts.append(rich_cards.buttons(rows + [[("Обычный вид", f"pr:plain:{p.id}")]]))
+    return rich_cards.frame("Карточка блюда", "".join(parts))
+
+
 async def _send_card(
-    call: CallbackQuery, repo: Repository, employee: Employee, is_newbie: bool, p: Product,
+    call: CallbackQuery, repo: Repository, employee: Employee, is_newbie: bool, p: Product, *, classic: bool = False, edit: bool = False,
 ) -> None:
     rows = []
     siblings = await repo.list_products(await effective_concept(repo, employee), p.category)
     if len(siblings) > 1:
         rows.append([("➡️ Следующее блюдо", f"pr:n:{p.id}")])
-    if is_newbie and not await repo.is_done(employee.id, KIND, p.id):
+    done = await repo.is_done(employee.id, KIND, p.id) if is_newbie else False
+    if is_newbie and not done:
         rows.append([("✅ Отметить изученным", f"pr:ok:{p.id}")])
     rows.append([("⬅️ К списку блюд", f"pr:c:{category_key(p.category)}")])
+    if rich_cards.enabled() and not classic:
+        content = rich_card(p, rows, done=done)
+        if edit:
+            await call.message.edit_text(rich_message=content, parse_mode=None)
+        else:
+            try:
+                await call.message.bot.send_rich_message(chat_id=call.message.chat.id, rich_message=content)
+            except TelegramBadRequest:
+                if not photo_direct_url(p.photo_url):
+                    raise
+                # Retry without a remote image, just as the classic card does.
+                await call.message.bot.send_rich_message(chat_id=call.message.chat.id, rich_message=rich_card(p, rows, with_photo=False, done=done))
+        return
     markup = inline(rows)
     text = card_text(p)
 
@@ -173,6 +206,16 @@ async def _send_card(
             # Telegram не смог скачать картинку (закрытый доступ, не картинка): покажем без неё
             log.warning("Не удалось отправить фото карточки %s: %s", p.id, p.photo_url)
     await call.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("pr:plain:"))
+async def plain_card(call: CallbackQuery, repo: Repository, employee: Employee, is_newbie: bool) -> None:
+    p = await repo.get_product(call.data.removeprefix("pr:plain:"), await effective_concept(repo, employee))
+    if p is None:
+        await call.answer("Карточка недоступна или скрыта.", show_alert=True)
+        return
+    await _send_card(call, repo, employee, is_newbie, p, classic=True)
+    await call.answer()
 
 
 @router.callback_query(F.data.startswith("pr:d:"))
@@ -197,9 +240,10 @@ async def next_dish(call: CallbackQuery, repo: Repository, employee: Employee, i
     siblings = await repo.list_products(concept, current.category)
     ids = [x.id for x in siblings]
     nxt = siblings[(ids.index(current.id) + 1) % len(siblings)]
-    await call.message.edit_reply_markup(reply_markup=None)  # убираем кнопки у прошлой карточки
+    if not call.message.rich_message:
+        await call.message.edit_reply_markup(reply_markup=None)  # старые обычные карточки
     repo.log(employee.id, "просмотр карточки", nxt.id)
-    await _send_card(call, repo, employee, is_newbie, nxt)
+    await _send_card(call, repo, employee, is_newbie, nxt, edit=bool(call.message.rich_message))
     await call.answer()
 
 
@@ -212,6 +256,11 @@ async def mark_done(call: CallbackQuery, repo: Repository, employee: Employee, i
         return
     new = await repo.mark_done(employee.id, KIND, p.id)
     await call.answer("Отмечено ✅" if new else "Уже отмечено ранее")
+    if call.message.rich_message:
+        if not new:
+            return
+        await _send_card(call, repo, employee, is_newbie, p, edit=True)
+        return
     # убираем кнопку «Отметить» из клавиатуры сообщения
     markup = call.message.reply_markup
     if markup is not None:

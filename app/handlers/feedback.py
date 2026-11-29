@@ -25,6 +25,7 @@ from app.keyboards import BTN_FEEDBACK, cancel_kb, inline, main_menu
 from app.models import Employee, Feedback
 from app.roles import Role
 from app.storage.repository import Repository
+from app import rich_cards
 
 log = logging.getLogger(__name__)
 
@@ -35,8 +36,32 @@ router.callback_query.filter(Registered())
 # Отдельный роутер для кнопок статуса в служебном чате (там пишут ТУ и собственник)
 chat_router = Router(name="feedback_chat")
 
-CATEGORIES = {"wish": "пожелание", "idea": "идея", "crit": "критика"}
+CATEGORIES = {"wish": "пожелание", "idea": "идея", "crit": "Обратная Связь"}
 STATUSES = {"n": "новое", "w": "в работе", "c": "закрыто"}
+
+
+class Response(StatesGroup):
+    text = State()
+    confirm = State()
+
+
+async def response_target(repo, employee, fb_id):
+    from app import schema as S
+    from app.news_access import scope
+    if not employee or not employee.active:
+        return None
+    chef = "бренд-шеф" in employee.position.lower().replace("бренд шеф", "бренд-шеф")
+    if employee.role not in {Role.HR, Role.TU, Role.DIRECTOR} and not chef:
+        return None
+    row = next((r for r in await repo.backend.read_all(S.FEEDBACK) if r.get("id") == fb_id), None)
+    if not row:
+        return None
+    _, restaurants = await scope(repo, employee)
+    if employee.role is not Role.HR and row.get("ресторан_id") not in (restaurants or set()):
+        return None
+    if row.get("категория") in {"идея", "пожелание"} and employee.role is not Role.TU:
+        return None
+    return row
 
 
 class Fb(StatesGroup):
@@ -53,16 +78,17 @@ def hashtag(value: str) -> str:
 
 
 @router.message(F.text == BTN_FEEDBACK)
-async def start(message: Message, state: FSMContext) -> None:
+async def start(message: Message, state: FSMContext, employee: Employee) -> None:
     await state.clear()
     await state.set_state(Fb.category)
-    await message.answer(
-        "💬 <b>Голос команды</b>\nЧто вы хотите отправить?",
-        reply_markup=inline([
-            [("🙏 Пожелание", "fb:cat:wish"), ("💡 Идея", "fb:cat:idea")],
-            [("🗣 Критика", "fb:cat:crit")],
-        ]),
-    )
+    rows = [[("🙏 Пожелание", "fb:cat:wish"), ("💡 Идея", "fb:cat:idea")],
+            [("🗣 Обратная Связь", "fb:cat:crit")]]
+    if employee.role in {Role.HR, Role.TU}:
+        rows.append([("📥 Текущие обращения", "fbin:open:0")])
+    if rich_cards.enabled():
+        await rich_cards.show_training(message, rich_cards.screen("💬 Голос команды", "<p>Что вы хотите отправить?</p>", rows), None)
+    else:
+        await message.answer("💬 <b>Голос команды</b>\nЧто вы хотите отправить?", reply_markup=inline(rows))
 
 
 @router.callback_query(Fb.category, F.data.startswith("fb:cat:"))
@@ -78,6 +104,82 @@ async def choose_category(call: CallbackQuery, state: FSMContext) -> None:
         "Напишите сообщение одним текстом. Можно приложить фото или файл с подписью.",
         reply_markup=cancel_kb(),
     )
+    await call.answer()
+
+
+async def inbox_rows(repo, employee):
+    """Проверка области доступа и для списка, и для прямого открытия карточки."""
+    from app import schema as S
+    from app.news_access import scope
+    if not employee or not employee.active or employee.role not in {Role.HR, Role.TU}:
+        return []
+    rows = await repo.backend.read_all(S.FEEDBACK)
+    if employee.role is Role.HR:
+        return rows
+    _, restaurants = await scope(repo, employee)
+    return [r for r in rows if r.get("ресторан_id") in (restaurants or set())]
+
+
+@router.callback_query(F.data.startswith("fbin:"))
+async def feedback_inbox(call: CallbackQuery, state: FSMContext, repo: Repository, employee: Employee):
+    if employee.role not in {Role.HR, Role.TU}:
+        await call.answer("Раздел недоступен.", show_alert=True)
+        return
+    parts = call.data.split(":")
+    if len(parts) != 3 or parts[1] not in {"open", "closed"} or not parts[2].isdigit():
+        await call.answer()
+        return
+    await state.clear()
+    mode = parts[1]
+    closed = {"закрыто", "закрыта", "завершена", "завершено"}
+    rows = [r for r in await inbox_rows(repo, employee)
+            if (r.get("статус", "").strip().lower() in closed) == (mode == "closed")]
+    rows.sort(key=lambda r: int(r["id"]) if r.get("id", "").isdigit() else 0, reverse=True)
+    page = min(int(parts[2]), max(0, (len(rows) - 1) // 8))
+    buttons = [[(f"№{r['id']} · {r.get('статус', 'новое')} · {r.get('категория', '')} · {r.get('ресторан') or r.get('ресторан_id', '')}",
+                  f"fbview:{r['id']}:{mode}:{page}")] for r in rows[page * 8:page * 8 + 8]]
+    nav = []
+    if page:
+        nav.append(("⬅️ Назад", f"fbin:{mode}:{page - 1}"))
+    if (page + 1) * 8 < len(rows):
+        nav.append(("Далее ➡️", f"fbin:{mode}:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([("📥 Текущие", "fbin:open:0"), ("✅ Завершённые", "fbin:closed:0")])
+    buttons.append([("⬅️ Голос команды", "fbinmenu")])
+    await call.message.answer(f"{'📥 Текущие обращения' if mode == 'open' else '✅ Завершённые обращения'}: {len(rows)}\n"
+                              + (f"Страница {page + 1}. Выберите обращение." if rows else "Обращений нет."), reply_markup=inline(buttons))
+    await call.answer()
+
+
+@router.callback_query(F.data == "fbinmenu")
+async def inbox_menu(call: CallbackQuery, state: FSMContext, employee: Employee):
+    await call.answer()
+    await start(call.message, state, employee)
+
+
+@router.callback_query(F.data.startswith("fbview:"))
+async def inbox_card(call: CallbackQuery, repo: Repository, employee: Employee):
+    parts = call.data.split(":")
+    if len(parts) != 4 or parts[2] not in {"open", "closed"} or not parts[3].isdigit():
+        await call.answer()
+        return
+    row = next((r for r in await inbox_rows(repo, employee) if r.get("id") == parts[1]), None)
+    if row is None:
+        await call.answer("Обращение недоступно.", show_alert=True)
+        return
+    fb = Feedback(row.get("категория", ""), row.get("ресторан_id", ""),
+                  row.get("анонимно", "").lower() == "да", row.get("контакт", ""), row.get("текст", ""), id=row["id"])
+    status = row.get("статус", "новое")
+    text = card_text(fb, row.get("ресторан", ""), html.quote(status), row.get("город_адрес", ""))
+    text += "\nДата: " + html.quote(row.get("дата", "—"))
+    if row.get("вложение") == "да":
+        text += "\n📎 Вложение — в первоначальном уведомлении об обращении."
+    buttons = []
+    if status not in {"закрыто", "закрыта", "завершена", "завершено"} and await response_target(repo, employee, row["id"]):
+        buttons = [[(b.text, b.callback_data) for b in line] for line in status_kb(row["id"]).inline_keyboard]
+    buttons.append([("⬅️ К обращениям", f"fbin:{parts[2]}:{parts[3]}")])
+    await call.message.answer(text, reply_markup=inline(buttons))
     await call.answer()
 
 
@@ -233,7 +335,10 @@ def card_text(fb: Feedback, restaurant_name: str, status: str, place: str = "") 
 
 
 def status_kb(fb_id: str):
-    return inline([[(f"• {name}", f"fbst:{fb_id}:{code}") for code, name in STATUSES.items()]])
+    return inline([[("Новая", f"fbst:{fb_id}:n"), ("В работе", f"fbst:{fb_id}:w")],
+                   [("✍️ Ответить на обращение", f"fbst:{fb_id}:c")],
+                   [("✅ Завершить обращение", f"fbst:{fb_id}:finish")],
+                   [("📥 Текущие обращения", "fbin:open:0")]])
 
 
 async def send_card(
@@ -265,14 +370,45 @@ async def send_card(
 
 
 @chat_router.callback_query(F.data.startswith("fbst:"))
-async def set_status(call: CallbackQuery, repo: Repository, config: Config) -> None:
+async def set_status(call: CallbackQuery, repo: Repository, config: Config, state: FSMContext) -> None:
     in_chat = config.feedback_chat_id is not None and call.message.chat.id == config.feedback_chat_id
     # личная копия: статус меняют только те, кому обращение приходит
     me = await repo.get_employee_by_telegram(call.from_user.id)
-    if not in_chat and (me is None or me.role not in (Role.HR, Role.TU, Role.DIRECTOR)):
+    if me is None or not me.active:
         await call.answer("Статус меняется только в служебном чате.", show_alert=True)
         return
     _, fb_id, code = call.data.split(":", 2)
+    row = await response_target(repo, me, fb_id)
+    if row is None:
+        await call.answer("Обращение вне вашей зоны ответственности. Идеи и пожелания обрабатывает ТУ.", show_alert=True)
+        return
+    if row.get("статус") in {"завершена", "завершено", "закрыто", "закрыта"}:
+        await call.answer("Обращение уже завершено.", show_alert=True)
+        return
+    if code == "finish":
+        await call.message.answer(f"Завершить обращение №{html.quote(fb_id)}? Оно перейдёт в завершённые.", reply_markup=inline([
+            [("✅ Подтвердить завершение", f"fbst:{fb_id}:finish_yes")],
+            [("⬅️ К обращению", f"fbview:{fb_id}:open:0")],
+        ]))
+        await call.answer()
+        return
+    if code == "finish_yes":
+        await repo.set_feedback_status(fb_id, "завершена")
+        await state.clear()
+        await call.message.edit_text(f"✅ Обращение №{html.quote(fb_id)} завершено.", reply_markup=inline([
+            [("✅ Завершённые обращения", "fbin:closed:0")], [("📥 Текущие обращения", "fbin:open:0")]]))
+        await call.answer("Обращение завершено")
+        return
+    if code == "c":
+        if call.message.chat.type != "private":
+            await call.answer("Ответьте через личную копию обращения в боте.", show_alert=True)
+            return
+        await state.clear()
+        await state.update_data(response_id=fb_id)
+        await state.set_state(Response.text)
+        await call.message.answer("Напишите публичный ответ для новостей ресторана. Не включайте личные данные автора обращения.", reply_markup=cancel_kb())
+        await call.answer()
+        return
     status = STATUSES.get(code)
     if status is None:
         await call.answer()
@@ -283,3 +419,56 @@ async def set_status(call: CallbackQuery, repo: Repository, config: Config) -> N
     if new != old:
         await call.message.edit_text(new, reply_markup=status_kb(fb_id))
     await call.answer(f"Статус: {status}")
+
+
+@router.message(Response.text, F.text)
+async def response_text(message: Message, state: FSMContext, repo: Repository, employee: Employee):
+    data = await state.get_data()
+    row = await response_target(repo, employee, data.get("response_id"))
+    if not row:
+        await state.clear()
+        return
+    text = message.text.strip()
+    if not 1 <= len(text) <= 3000:
+        await message.answer("Ответ должен содержать от 1 до 3000 символов.")
+        return
+    await state.update_data(response=text)
+    await state.set_state(Response.confirm)
+    await message.answer(f"Будет опубликовано в новостях ресторана {html.quote(row.get('ресторан', ''))}:\n\n{html.quote(text)}",
+                         reply_markup=inline([[("Опубликовать ответ", "fbr:publish")], [("Отмена", "fbr:cancel")]]))
+
+
+@router.callback_query(Response.confirm, F.data == "fbr:cancel")
+async def response_cancel(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.message.edit_text("Ответ не опубликован.")
+    await call.answer()
+
+
+@router.callback_query(Response.confirm, F.data == "fbr:publish")
+async def response_publish(call: CallbackQuery, state: FSMContext, repo: Repository, employee: Employee):
+    from app.models import NewsPost
+    data = await state.get_data()
+    row = await response_target(repo, employee, data.get("response_id"))
+    if not row or row.get("статус") in {"завершена", "завершено", "закрыто", "закрыта"}:
+        await call.answer("Обращение недоступно или завершено.", show_alert=True)
+        return
+    restaurant = await repo.get_restaurant(row.get("ресторан_id", ""))
+    if not restaurant:
+        await call.answer("Ресторан обращения не найден.", show_alert=True)
+        return
+    title = f"Ответ на обращение №{row['id']} — Голос команды"
+    existing = next((p for p in await repo.list_news() if p.title == title and p.restaurant_id == restaurant.id), None)
+    if existing is None:
+        await repo.add_news(NewsPost("", "", employee.id, employee.full_name, title, data["response"],
+                                    restaurant.concept_id, restaurant_id=restaurant.id))
+    else:
+        await call.answer("Ответ уже опубликован. Изменить его можно в разделе Новости.", show_alert=True)
+        await state.clear()
+        return
+    await repo.set_feedback_status(row["id"], "в работе")
+    await state.clear()
+    await call.message.edit_text("Ответ опубликован в новостях ресторана. Статус: в работе. Завершите обращение, когда вопрос решён.", reply_markup=inline([
+        [("✅ Завершить обращение", f"fbst:{row['id']}:finish")],
+        [("📥 Текущие обращения", "fbin:open:0")]]))
+    await call.answer()

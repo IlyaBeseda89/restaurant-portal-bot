@@ -79,6 +79,11 @@ class FakeSession(BaseSession):
 
 
 @pytest.fixture(autouse=True)
+def _classic_cards(monkeypatch):
+    monkeypatch.setenv("RICH_MESSAGES", "0")
+
+
+@pytest.fixture(autouse=True)
 def _reset_concept_choice():
     from app import scope
 
@@ -109,6 +114,10 @@ class Harness:
         from app.__main__ import build_dispatcher
         from app.handlers import (
             admin,
+            adaptation,
+            thanks,
+            testing,
+            local_staff,
             feedback,
             knowledge,
             menu,
@@ -124,9 +133,10 @@ class Harness:
 
         # Роутеры — модульные объекты, в aiogram их можно подключить лишь раз.
         # Для отдельного диспетчера на каждый тест отцепляем их от прошлого.
-        for r in (registration.router, feedback.chat_router, knowledge.router, products.router,
+        for r in (registration.router, testing.router, adaptation.router, thanks.router,
+                  feedback.chat_router, knowledge.router, products.router,
                   trainings.router, schedule_add.router, training_requests.router, admin.router, start.router, stats.router,
-                  feedback.router, news.router,
+                  feedback.router, news.router, local_staff.router,
                   menu.router):
             r._parent_router = None
 
@@ -149,14 +159,14 @@ class Harness:
         )
         await self.dp.feed_update(self.bot, Update(update_id=self._next(), message=msg))
 
-    async def click(self, user_id: int, data: str, chat_id: int | None = None, msg_text: str = "x") -> None:
+    async def click(self, user_id: int, data: str, chat_id: int | None = None, msg_text: str = "x", **extra) -> None:
         from aiogram.types import CallbackQuery
 
         user = User(id=user_id, is_bot=False, first_name="T", username=f"user{user_id}")
         msg = Message(
             message_id=self._next(), date=dt.datetime.now(),
             chat=Chat(id=chat_id or user_id, type="private" if not chat_id else "supergroup"),
-            text=msg_text,
+            text=msg_text, **extra,
         )
         cq = CallbackQuery(id=str(self._next()), from_user=user, chat_instance="ci", message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self._next(), callback_query=cq))

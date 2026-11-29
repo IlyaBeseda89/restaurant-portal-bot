@@ -21,6 +21,7 @@ from app.models import Employee, TrainingRequest, parse_datetime
 from app.notify import send_to
 from app.roles import Section
 from app.storage.repository import Repository
+from app import rich_cards
 
 log = logging.getLogger(__name__)
 
@@ -58,10 +59,11 @@ async def start(message: Message, state: FSMContext, repo: Repository) -> None:
         await message.answer("Тем тренингов пока нет. Их добавляет менеджер по обучению в таблице «Темы тренингов».")
         return
     await state.set_state(Req.topic)
-    await message.answer(
-        "📋 <b>Заявка на тренинг</b>\nВыберите тему:",
-        reply_markup=inline([[(t.name, f"rq:t:{t.id}")] for t in topics]),
-    )
+    rows = [[(t.name, f"rq:t:{t.id}")] for t in topics]
+    if rich_cards.enabled():
+        await rich_cards.show_training(message, rich_cards.screen("📋 Заявка на тренинг", "<p>Выберите тему:</p>", rows), None)
+    else:
+        await message.answer("📋 <b>Заявка на тренинг</b>\nВыберите тему:", reply_markup=inline(rows))
 
 
 @router.callback_query(Req.topic, F.data.startswith("rq:t:"))

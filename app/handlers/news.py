@@ -23,6 +23,7 @@ from app.models import Employee, NewsPost
 from app.roles import Role, Section, can
 from app.scope import concept_key
 from app.storage.repository import Repository
+from app import news_access
 
 log = logging.getLogger(__name__)
 
@@ -55,10 +56,13 @@ def can_post(employee: Employee) -> bool:
 
 
 async def concept_names(repo: Repository, active_only: bool = False) -> dict[str, str]:
-    return {c.id: c.name or c.id for c in await repo.list_concepts(active_only=active_only)}
+    return {**{c.id: c.name or c.id for c in await repo.list_concepts(active_only=active_only)},
+            **{"restaurant:" + r.id: r.name for r in await repo.list_restaurants(active_only=False)}}
 
 
 def tag(post: NewsPost, names: dict[str, str]) -> str:
+    if post.restaurant_id:
+        return "🏠 " + html.quote(names.get("restaurant:" + post.restaurant_id, post.restaurant_id))
     return f"🏷 {names.get(post.concept_id, post.concept_id)}" if post.concept_id else "🌐 Для всех"
 
 
@@ -71,7 +75,7 @@ def render(post: NewsPost, names: dict[str, str]) -> str:
 
 
 async def feed(repo: Repository, employee: Employee, page: int):
-    posts = await repo.list_news(await repo.concept_of(employee))
+    posts = [p for p in await repo.list_news() if await news_access.visible(repo, employee, p)]
     names = await concept_names(repo)
     page = max(0, min(page, max(0, (len(posts) - 1) // PAGE)))
     rows = [
@@ -121,12 +125,11 @@ async def send_post(bot: Bot, chat_id: int, post: NewsPost, names: dict[str, str
 async def open_post(call: CallbackQuery, bot: Bot, repo: Repository, employee: Employee) -> None:
     await call.answer()
     post = await repo.get_news(call.data.removeprefix("nw:o:"))
-    visible = await repo.concept_of(employee)
-    if post is None or (visible is not None and post.concept_id not in ("", visible)):
+    if post is None or not await news_access.visible(repo, employee, post):
         await call.message.answer("Эта новость больше недоступна.")
         return
     markup = None
-    if post.author_id == employee.id or employee.role in MODERATORS:
+    if await news_access.editable(repo, employee, post):
         markup = inline([[("✏️ Изменить", f"nw:x:{post.id}"), ("🗑 Скрыть", f"nw:h:{post.id}")]])
     await send_post(bot, call.message.chat.id, post, await concept_names(repo), markup)
 
@@ -138,7 +141,7 @@ async def hide(call: CallbackQuery, repo: Repository, employee: Employee) -> Non
     if post is None:
         await call.message.answer("Новость уже скрыта.")
         return
-    if post.author_id != employee.id and employee.role not in MODERATORS:
+    if not await news_access.editable(repo, employee, post):
         await call.message.answer("Скрыть новость может её автор, ТУ, менеджер по обучению или HR.")
         return
     await repo.hide_news(post.id)
@@ -185,16 +188,19 @@ async def got_text(message: Message, state: FSMContext) -> None:
 
 
 async def ask_audience(message: Message, state: FSMContext, repo: Repository, employee: Employee) -> None:
-    base = await repo.concept_of(employee)
-    names = await concept_names(repo, active_only=True)
-    if base is None:
-        rows = [[("🌐 Для всех концепций", "nw:a:all")]]
-        rows += [[(f"🏷 {n}", f"nw:a:{concept_key(cid)}")] for cid, n in names.items()]
+    choices = await news_access.audiences(repo, employee)
+    if not choices:
+        await state.clear()
+        await message.answer("Нет назначенных ресторанов или концепций для публикации.")
+    elif len(choices) == 1:
+        cid, rid, _ = next(iter(choices.values()))
+        await state.update_data(concept_id=cid, restaurant_id=rid)
+        await show_preview(message, state, repo, employee)
+    else:
         await state.set_state(NewsForm.audience)
-        await message.answer("Для кого эта новость?", reply_markup=inline(rows))
-        return
-    await state.update_data(concept_id=base)
-    await show_preview(message, state, repo, employee)
+        await message.answer("Для кого эта новость?", reply_markup=inline([
+            [(name, f"nw:a:{key}")] for key, (_, _, name) in choices.items()
+        ]))
 
 
 @router.message(NewsForm.photo, F.photo)
@@ -214,23 +220,22 @@ async def no_photo(call: CallbackQuery, state: FSMContext, repo: Repository, emp
 async def choose_audience(call: CallbackQuery, state: FSMContext, repo: Repository, employee: Employee) -> None:
     await call.answer()
     key = call.data.removeprefix("nw:a:")
-    concept_id = ""
-    if key != "all":
-        concept_id = next((c for c in await concept_names(repo) if concept_key(c) == key), None)
-        if concept_id is None:
-            await call.message.answer("Не нашёл такую концепцию. Выберите из кнопок.")
-            return
-    await state.update_data(concept_id=concept_id)
+    choice = (await news_access.audiences(repo, employee)).get(key)
+    if choice is None:
+        await call.message.answer("Эта аудитория недоступна.")
+        return
+    concept_id, restaurant_id, _ = choice
+    await state.update_data(concept_id=concept_id, restaurant_id=restaurant_id)
     await show_preview(call.message, state, repo, employee)
 
 
-async def recipients(repo: Repository, concept_id: str, author_id: str) -> list[Employee]:
+async def recipients(repo: Repository, concept_id: str, author_id: str, restaurant_id: str = "") -> list[Employee]:
     result = []
     for e in await repo.list_employees():
         if not e.active or not e.telegram_id or e.id == author_id:
             continue
-        base = await repo.concept_of(e)
-        if not concept_id or base is None or base == concept_id:
+        post = NewsPost("", "", author_id, "", "", "", concept_id, restaurant_id=restaurant_id)
+        if await news_access.visible(repo, e, post):
             result.append(e)
     return result
 
@@ -239,7 +244,8 @@ async def show_preview(message: Message, state: FSMContext, repo: Repository, em
     data = await state.get_data()
     post = NewsPost("", repo._now_str(), employee.id, employee.full_name, data["title"], data["text"],
                     data.get("concept_id", ""), data.get("photo", ""))
-    count = len(await recipients(repo, post.concept_id, employee.id))
+    post.restaurant_id = data.get("restaurant_id", "")
+    count = len(await recipients(repo, post.concept_id, employee.id, post.restaurant_id))
     await state.set_state(NewsForm.confirm)
     await message.answer("Так новость увидят читатели:")
     await send_post(message.bot, message.chat.id, post, await concept_names(repo))
@@ -264,13 +270,17 @@ async def publish(
     await state.clear()
     post = NewsPost("", "", employee.id, employee.full_name, data["title"], data["text"],
                     data.get("concept_id", ""), data.get("photo", ""))
+    post.restaurant_id = data.get("restaurant_id", "")
+    if not can_post(employee) or not any((c, r) == (post.concept_id, post.restaurant_id) for c, r, _ in (await news_access.audiences(repo, employee)).values()):
+        await call.message.answer("Аудитория публикации недоступна.")
+        return
     post.id = await repo.add_news(post)
     post.date = repo._now_str()
     repo.log(employee.id, "новости: опубликована", post.id)
     reply = f"✅ Новость «{html.quote(post.title)}» опубликована в ленте."
     if call.data.endswith("push"):
         names = await concept_names(repo)
-        people = await recipients(repo, post.concept_id, employee.id)
+        people = await recipients(repo, post.concept_id, employee.id, post.restaurant_id)
         sent = 0
         for person in people:
             try:
@@ -316,7 +326,7 @@ async def edit_draft(call: CallbackQuery, state: FSMContext, repo: Repository, e
 async def edit_published(call: CallbackQuery, state: FSMContext, repo: Repository, employee: Employee) -> None:
     await call.answer()
     post = await repo.get_news(call.data.removeprefix("nw:x:"))
-    if post is None or (post.author_id != employee.id and employee.role not in MODERATORS):
+    if post is None or not await news_access.editable(repo, employee, post):
         await call.message.answer("Править новость может её автор, ТУ, менеджер по обучению или HR.")
         return
     await state.clear()
@@ -350,7 +360,7 @@ async def apply_edit(
         await show_preview(message, state, repo, employee)
         return
     post = await repo.get_news(edit_id)
-    if post is None or (post.author_id != employee.id and employee.role not in MODERATORS):
+    if post is None or not await news_access.editable(repo, employee, post):
         await state.clear()
         await message.answer("Править эту новость нельзя.")
         return
@@ -402,11 +412,11 @@ async def resend(call: CallbackQuery, bot: Bot, repo: Repository, employee: Empl
     if key == "no":
         return
     post = await repo.get_news(key)
-    if post is None or (post.author_id != employee.id and employee.role not in MODERATORS):
+    if post is None or not await news_access.editable(repo, employee, post):
         await call.message.answer("Рассылка недоступна.")
         return
     names = await concept_names(repo)
-    people = await recipients(repo, post.concept_id, employee.id)
+    people = await recipients(repo, post.concept_id, employee.id, post.restaurant_id)
     sent = 0
     for person in people:
         try:

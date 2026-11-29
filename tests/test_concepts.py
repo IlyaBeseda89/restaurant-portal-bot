@@ -122,6 +122,17 @@ async def test_empty_flag_follows_role(h, repo):
     assert "Бургеры" not in texts(h.last_markup(209))
 
 
+async def test_office_restaurant_is_global_scope(h, repo):
+    await repo.backend.append(S.RESTAURANTS, {
+        "id": "office", "название": "Офис", "концепция_id": "",
+        "город": "Москва", "адрес": "", "активен": "да",
+    })
+    code, fio = await other_employee(repo, ресторан_id="office")
+    employee = await repo.get_employee_by_code(code)
+    assert employee is not None
+    assert await repo.concept_of(employee) is None
+
+
 async def test_hidden_concept_is_not_offered(repo):
     concepts = await repo.list_concepts()
     hidden = concepts[0]
